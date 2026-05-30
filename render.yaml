@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: lighter-tracker-server
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: LIGHTER_TOKEN
+        sync: false
+      - key: PORT
+        value: 8080
