@@ -1,379 +1,664 @@
 import asyncio
 import json
 import os
+import io
+import csv
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from aiohttp import web, ClientSession, WSMsgType
-import aiohttp
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger(__name__)
 
-# ── In-memory store ──
-trades = {}       # trade_id -> trade dict
-positions = {}    # market_id -> position dict
+trades = {}
+funding = {}
+positions = {}
+
+# Movimientos storage (deposits/withdrawals) - persisted to disk
+import json as _json
+
+MOVIMIENTOS_FILE = '/tmp/movimientos.json'
+
+def load_movimientos_data():
+    try:
+        with open(MOVIMIENTOS_FILE) as f:
+            return _json.load(f)
+    except:
+        return {'account1': [], 'account2': [], 'reserva_pct': 25}
+
+def save_movimientos_data(data):
+    try:
+        with open(MOVIMIENTOS_FILE, 'w') as f:
+            _json.dump(data, f)
+        return True
+    except Exception as e:
+        log.error(f"save_movimientos: {e}")
+        return False
+
+movimientos_data = load_movimientos_data()
+market_map = {}
 connected = False
 last_update = 0
 
+# Account 2
+trades2 = {}
+funding2 = {}
+positions2 = {}
+connected2 = False
+last_update2 = 0
+initial_load_done2 = False
+account_balance2 = None
+account_balance = {'value': None, 'field': ''}
+initial_load_done = False
+last_incremental = 0
+
 TOKEN = os.environ.get('LIGHTER_TOKEN', '')
+TOKEN2 = os.environ.get('LIGHTER_TOKEN_2', '')
+BASE = 'https://mainnet.zklighter.elliot.ai'
 BASE_WS = 'wss://mainnet.zklighter.elliot.ai/stream'
-BASE_HTTP = 'https://mainnet.zklighter.elliot.ai'
+GENESIS_MS = 1737072000000
 
-def parse_account_index(token):
-    try:
-        parts = token.split(':')
-        if len(parts) >= 2:
-            return parts[1]
-    except:
-        pass
-    return None
+def get_account():
+    try: return TOKEN.split(':')[1]
+    except: return None
 
-def calc_pnl(trade, account_index):
-    """Calculate realized PnL for a trade fill from position data."""
+def get_account2():
+    try: return TOKEN2.split(':')[1]
+    except: return None
+
+def hdrs2():
+    return {'Authorization': TOKEN2}
+
+def hdrs():
+    return {'Authorization': TOKEN}
+
+def to_ms(dt):
+    return int(dt.timestamp() * 1000)
+
+def from_ms(ms):
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+
+def today_start_ms():
+    now = datetime.now(timezone.utc)
+    return to_ms(now.replace(hour=0, minute=0, second=0, microsecond=0))
+
+async def load_markets(session):
+    global market_map
     try:
-        is_ask = str(trade.get('ask_account_id', '')) == str(account_index)
-        side = 'short' if is_ask else 'long'
-        price = float(trade.get('price', 0))
-        size = float(trade.get('size', 0))
-        market_id = trade.get('market_id', 0)
-        
-        # Use position entry data if available
-        if is_ask:
-            pos_size_before = float(trade.get('maker_position_size_before') or trade.get('taker_position_size_before') or 0)
-            entry_quote_before = float(trade.get('maker_entry_quote_before') or trade.get('taker_entry_quote_before') or 0)
-        else:
-            pos_size_before = float(trade.get('taker_position_size_before') or trade.get('maker_position_size_before') or 0)
-            entry_quote_before = float(trade.get('taker_entry_quote_before') or trade.get('maker_entry_quote_before') or 0)
-        
-        if pos_size_before != 0 and entry_quote_before != 0:
-            avg_entry = abs(entry_quote_before / pos_size_before)
-            if side == 'long':
-                pnl = (price - avg_entry) * size
-            else:
-                pnl = (avg_entry - price) * size
-            return round(pnl, 6)
+        async with session.get(BASE + '/api/v1/orderBookDetails') as r:
+            if r.status == 200:
+                for m in (await r.json()).get('order_book_details', []):
+                    market_map[str(m['market_id'])] = m['symbol']
+                log.info(f"Markets: {len(market_map)}")
     except Exception as e:
-        log.debug(f"PnL calc error: {e}")
-    return None
+        log.error(f"Markets: {e}")
 
-async def fetch_initial_trades(session, account_index, token):
-    """Load last 500 trades via REST on startup."""
-    global trades
-    log.info(f"Loading initial trades for account {account_index}...")
+def sym(mid):
+    return market_map.get(str(mid), f'market_{mid}')
+
+def parse_trade_csv(text):
+    result = {}
+    try:
+        for row in csv.DictReader(io.StringIO(text.strip())):
+            market = row.get('Market', '?')
+            side_raw = row.get('Side', '').lower()
+            is_open = 'open' in side_raw
+            is_long = 'long' in side_raw
+            pnl_raw = row.get('Closed PnL', '-')
+            pnl = None if pnl_raw in ('-', '', 'null') else float(pnl_raw)
+            date_str = row.get('Date', '')
+            try:
+                ts = to_ms(datetime.strptime(date_str, '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc))
+            except:
+                ts = int(time.time() * 1000)
+            price = float(row.get('Price', 0) or 0)
+            size = float(row.get('Size', 0) or 0)
+            fee = float(row.get('Fee', 0) or 0)
+            tid = f"{date_str}_{market}_{side_raw}_{price}_{size}".replace(' ', '_')
+            result[tid] = {
+                'id': tid, 'symbol': market,
+                'side': 'long' if is_long else 'short',
+                'tradeType': 'open' if is_open else 'close',
+                'price': price, 'size': size, 'pnl': pnl,
+                'fee': fee, 'ts': ts, 'source': 'export'
+            }
+    except Exception as e:
+        log.error(f"parse_trade_csv: {e}")
+    return result
+
+async def export_call(session, account, start_ms, end_ms, etype):
+    url = f"{BASE}/api/v1/export?account_index={account}&type={etype}&start_timestamp={start_ms}&end_timestamp={end_ms}"
+    try:
+        async with session.get(url, headers=hdrs()) as r:
+            if r.status != 200:
+                return None
+            data = await r.json()
+            data_url = data.get('data_url') or data.get('url')
+            if not data_url:
+                return None
+        async with session.get(data_url) as r:
+            if r.status != 200:
+                return None
+            return await r.text()
+    except Exception as e:
+        log.debug(f"export_call {etype}: {e}")
+        return None
+
+async def load_all_funding(session, account, start_ts=None):
+    now_ms = int(time.time() * 1000)
+    start = start_ts or GENESIS_MS
     cursor = None
-    loaded = 0
-    for _ in range(5):  # max 5 batches = 500 trades
-        url = f"{BASE_HTTP}/api/v1/trades?account_index={account_index}&sort_by=trade_id&sort_dir=desc&limit=100&market_id=255"
+    total = 0
+    while True:
+        url = (f"{BASE}/api/v1/positionFunding"
+               f"?account_index={account}&market_id=255&limit=100"
+               f"&start_timestamp={start}&end_timestamp={now_ms}")
         if cursor:
             url += f"&cursor={cursor}"
         try:
-            async with session.get(url, headers={'Authorization': token}) as r:
+            async with session.get(url, headers=hdrs()) as r:
                 if r.status != 200:
-                    log.warning(f"Initial load HTTP {r.status}")
                     break
                 data = await r.json()
-                raw = data.get('trades') or data.get('fills') or data.get('data') or []
-                if not raw:
+                items = data.get('position_fundings', [])
+                if not items:
                     break
-                for t in raw:
-                    tid = str(t.get('trade_id') or t.get('id', ''))
-                    is_ask = str(t.get('ask_account_index', '')) == str(account_index)
-                    side = 'short' if is_ask else 'long'
-                    pnl = calc_pnl(t, account_index)
-                    trades[tid] = {
-                        'id': tid,
-                        'symbol': t.get('market') or t.get('market_name') or f"market_{t.get('market_id','?')}",
-                        'side': side,
-                        'price': float(t.get('price', 0)),
-                        'size': float(t.get('base_amount') or t.get('size') or 0),
-                        'pnl': pnl,
-                        'fee': float(t.get('fee', 0) or 0),
-                        'type': t.get('type', 'trade'),
-                        'ts': t.get('timestamp') or t.get('created_at') or int(time.time()*1000),
-                        'source': 'api'
-                    }
-                loaded += len(raw)
-                cursor = data.get('next_cursor') or data.get('cursor')
-                log.info(f"Loaded batch: {loaded} trades total")
-                if not cursor or len(raw) < 100:
+                for item in items:
+                    fid = str(item.get('funding_id', ''))
+                    mid = str(item.get('market_id', ''))
+                    payment = float(item.get('change', 0))
+                    ts_val = item.get('timestamp', now_ms)
+                    if fid:
+                        funding[fid] = {
+                            'id': fid, 'symbol': sym(mid),
+                            'side': item.get('position_side', 'long'),
+                            'payment': payment, 'rate': item.get('rate', ''),
+                            'ts': ts_val
+                        }
+                        total += 1
+                cursor = data.get('next_cursor')
+                if not cursor or len(items) < 100:
                     break
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.2)
         except Exception as e:
-            log.error(f"Initial load error: {e}")
+            log.error(f"load_funding: {e}")
             break
-    log.info(f"Initial load complete: {loaded} trades")
+    ft = round(sum(f['payment'] for f in funding.values()), 4)
+    log.info(f"Funding: {total} payments, total={ft}")
 
-async def fetch_initial_positions(session, account_index, token):
-    """Load current positions with realized PnL."""
-    global positions
+async def historical_load(session, account):
+    global initial_load_done
+    log.info("=== HISTORICAL LOAD START ===")
+    now = datetime.now(timezone.utc)
+    genesis = from_ms(GENESIS_MS).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    cur = genesis
+    chunks = []
+    while cur < now:
+        nxt = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
+        chunks.append((to_ms(cur), to_ms(min(nxt, now))))
+        cur = nxt
+    log.info(f"Loading {len(chunks)} monthly chunks")
+    for i, (s, e) in enumerate(chunks):
+        label = from_ms(s).strftime('%Y-%m')
+        text = await export_call(session, account, s, e, 'trade')
+        if text:
+            chunk = parse_trade_csv(text)
+            trades.update(chunk)
+            log.info(f"Chunk {i+1}/{len(chunks)} {label}: +{len(chunk)} trades (total {len(trades)})")
+        await asyncio.sleep(0.3)
+    await load_all_funding(session, account)
+    wp = sum(1 for t in trades.values() if t.get('pnl') is not None)
+    ft = round(sum(f['payment'] for f in funding.values()), 4)
+    log.info(f"=== DONE: {len(trades)} trades ({wp} with PnL), {len(funding)} funding, total={ft} ===")
+    initial_load_done = True
+
+async def incremental_update(session, account):
+    global last_incremental
+    now_ms = int(time.time() * 1000)
+    # Go back to start of previous month to never miss trades
+    now_dt = datetime.now(timezone.utc)
+    prev_month = (now_dt.replace(day=1) - timedelta(days=1)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    ts = to_ms(prev_month)
+    log.info("Incremental update...")
+    text = await export_call(session, account, ts, now_ms, 'trade')
+    if text:
+        new = parse_trade_csv(text)
+        before = len(trades)
+        trades.update(new)
+        log.info(f"Incremental: +{len(trades)-before} new trades")
+    await asyncio.sleep(0.3)
+    await load_all_funding(session, account, start_ts=ts)
+    await load_positions(session, account)
+    last_incremental = now_ms
+
+async def load_positions(session, account):
+    global positions, account_balance
     try:
-        url = f"{BASE_HTTP}/api/v1/account?by=index&value={account_index}"
-        async with session.get(url, headers={'Authorization': token}) as r:
+        async with session.get(f"{BASE}/api/v1/account?by=index&value={account}", headers=hdrs()) as r:
             if r.status == 200:
                 data = await r.json()
-                pos_data = data.get('positions') or {}
-                for mid, pos in pos_data.items():
+                # Extract account balance/equity
+                acct = data.get('account') or data.get('account_info') or data
+                for key in ['total_account_value','account_value','equity','total_equity',
+                            'total_collateral','collateral','balance','total_balance',
+                            'net_account_value','portfolio_value']:
+                    val = acct.get(key)
+                    if val is not None:
+                        try:
+                            account_balance['value'] = float(val)
+                            account_balance['field'] = key
+                            log.info(f"Account balance: {key}={val}")
+                            break
+                        except: pass
+                for mid, pos in (data.get('positions') or {}).items():
                     positions[str(mid)] = {
-                        'market_id': mid,
-                        'symbol': pos.get('symbol', f'market_{mid}'),
+                        'market_id': mid, 'symbol': sym(mid),
                         'side': 'long' if int(pos.get('sign', 1)) > 0 else 'short',
                         'size': float(pos.get('position', 0)),
                         'avg_entry': float(pos.get('avg_entry_price', 0)),
                         'unrealized_pnl': float(pos.get('unrealized_pnl', 0)),
                         'realized_pnl': float(pos.get('realized_pnl', 0)),
                         'liquidation_price': float(pos.get('liquidation_price', 0)),
-                        'updated_at': int(time.time()*1000)
                     }
-                log.info(f"Loaded {len(positions)} positions")
     except Exception as e:
-        log.error(f"Positions load error: {e}")
+        log.error(f"positions: {e}")
 
-async def ws_listener():
-    """Connect to Lighter WebSocket and listen for real-time trades."""
-    global trades, positions, connected, last_update
-    account_index = parse_account_index(TOKEN)
-    if not TOKEN or not account_index:
-        log.error("No LIGHTER_TOKEN set. Set it as environment variable.")
-        return
-
-    async with ClientSession() as session:
-        await fetch_initial_trades(session, account_index, TOKEN)
-        await fetch_initial_positions(session, account_index, TOKEN)
-
-        while True:
-            try:
-                log.info("Connecting to Lighter WebSocket...")
-                async with session.ws_connect(BASE_WS, heartbeat=60) as ws:
-                    connected = True
-                    log.info("WebSocket connected")
-
-                    # Subscribe to account trades and positions
-                    await ws.send_json({
-                        "type": "subscribe",
-                        "channel": f"account_all_trades/{account_index}",
-                        "auth": TOKEN
-                    })
-                    await ws.send_json({
-                        "type": "subscribe", 
-                        "channel": f"account_all_positions/{account_index}",
-                        "auth": TOKEN
-                    })
-                    log.info(f"Subscribed to trades and positions for account {account_index}")
-
-                    async for msg in ws:
-                        if msg.type == WSMsgType.TEXT:
-                            try:
-                                data = json.loads(msg.data)
-                                msg_type = data.get('type', '')
-                                
-                                # New trade
-                                if 'trade' in msg_type.lower() or 'trades' in msg_type.lower():
-                                    trade_data = data.get('trade') or data.get('trades') or data.get('data')
-                                    if isinstance(trade_data, list):
-                                        for t in trade_data:
-                                            process_ws_trade(t, account_index)
-                                    elif isinstance(trade_data, dict):
-                                        process_ws_trade(trade_data, account_index)
-                                
-                                # Position update (has realized_pnl)
-                                elif 'position' in msg_type.lower():
-                                    pos_data = data.get('position') or data.get('positions') or data.get('data')
-                                    if isinstance(pos_data, list):
-                                        for p in pos_data:
-                                            process_ws_position(p)
-                                    elif isinstance(pos_data, dict):
-                                        process_ws_position(pos_data)
-                                
-                                last_update = int(time.time()*1000)
-                            except Exception as e:
-                                log.debug(f"WS message parse error: {e}")
-                        
-                        elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
-                            log.warning(f"WS closed/error: {msg.type}")
-                            break
-
-            except Exception as e:
-                log.error(f"WS error: {e}")
-                connected = False
-            
-            log.info("WS disconnected, reconnecting in 5s...")
-            connected = False
-            await asyncio.sleep(5)
-
-def process_ws_trade(t, account_index):
-    global trades, last_update
+def process_ws_trade(t, account):
     try:
         tid = str(t.get('trade_id') or t.get('id', ''))
-        if not tid:
-            return
-        is_ask = str(t.get('ask_account_id', '')) == str(account_index)
-        side = 'short' if is_ask else 'long'
-        pnl = calc_pnl(t, account_index)
+        if not tid or tid in trades: return
+        is_ask = str(t.get('ask_account_id', '')) == str(account)
         trades[tid] = {
-            'id': tid,
-            'symbol': t.get('market') or t.get('symbol') or f"market_{t.get('market_id','?')}",
-            'side': side,
+            'id': tid, 'symbol': sym(str(t.get('market_id', ''))),
+            'side': 'short' if is_ask else 'long',
+            'tradeType': 'unknown',
             'price': float(t.get('price', 0)),
             'size': float(t.get('size', 0)),
-            'pnl': pnl,
-            'fee': float(t.get('taker_fee') or t.get('maker_fee') or t.get('fee') or 0),
-            'type': t.get('type', 'trade'),
-            'ts': t.get('timestamp') or int(time.time()*1000),
+            'pnl': None,
+            'fee': float(t.get('taker_fee') or t.get('maker_fee') or 0),
+            'ts': t.get('timestamp') or int(time.time() * 1000),
             'source': 'ws'
         }
-        last_update = int(time.time()*1000)
-        log.info(f"New trade: {tid} {side} {t.get('symbol','?')} PnL={pnl}")
+        global last_update
+        last_update = int(time.time() * 1000)
+        log.info(f"WS trade: {trades[tid]['symbol']}")
     except Exception as e:
-        log.debug(f"process_ws_trade error: {e}")
+        log.debug(f"ws_trade: {e}")
 
 def process_ws_position(p):
-    global positions, last_update
     try:
         mid = str(p.get('market_id', ''))
-        if not mid:
-            return
-        existing = positions.get(mid, {})
+        if not mid: return
         positions[mid] = {
-            'market_id': mid,
-            'symbol': p.get('symbol') or existing.get('symbol', f'market_{mid}'),
+            'market_id': mid, 'symbol': sym(mid),
             'side': 'long' if int(p.get('sign', 1)) > 0 else 'short',
             'size': float(p.get('position', 0)),
             'avg_entry': float(p.get('avg_entry_price', 0)),
             'unrealized_pnl': float(p.get('unrealized_pnl', 0)),
             'realized_pnl': float(p.get('realized_pnl', 0)),
             'liquidation_price': float(p.get('liquidation_price', 0)),
-            'updated_at': int(time.time()*1000)
         }
-        last_update = int(time.time()*1000)
+        global last_update
+        last_update = int(time.time() * 1000)
     except Exception as e:
-        log.debug(f"process_ws_position error: {e}")
+        log.debug(f"ws_pos: {e}")
 
-# ── HTTP API endpoints ──
+async def ws_listener():
+    global connected, last_update
+    account = get_account()
+    if not TOKEN or not account:
+        log.error("No LIGHTER_TOKEN")
+        return
+    async with ClientSession() as session:
+        await load_markets(session)
+        await load_positions(session, account)
+        await historical_load(session, account)
+        async def scheduler():
+            while True:
+                await asyncio.sleep(900)
+                await incremental_update(session, account)
+        asyncio.ensure_future(scheduler())
+        while True:
+            try:
+                async with session.ws_connect(BASE_WS, heartbeat=60) as ws:
+                    connected = True
+                    await ws.send_json({"type": "subscribe", "channel": f"account_all_trades/{account}", "auth": TOKEN})
+                    await ws.send_json({"type": "subscribe", "channel": f"account_all_positions/{account}", "auth": TOKEN})
+                    log.info(f"WS connected account {account}")
+                    async for msg in ws:
+                        if msg.type == WSMsgType.TEXT:
+                            try:
+                                d = json.loads(msg.data)
+                                mt = d.get('type', '')
+                                if 'trade' in mt.lower():
+                                    td = d.get('trade') or d.get('trades') or d.get('data')
+                                    for t in ([td] if isinstance(td, dict) else (td or [])):
+                                        process_ws_trade(t, account)
+                                elif 'position' in mt.lower():
+                                    pd = d.get('position') or d.get('positions') or d.get('data')
+                                    for p in ([pd] if isinstance(pd, dict) else (pd or [])):
+                                        process_ws_position(p)
+                                last_update = int(time.time() * 1000)
+                            except: pass
+                        elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
+                            break
+            except Exception as e:
+                log.error(f"WS: {e}")
+            connected = False
+            log.info("WS disconnected, reconnecting in 5s...")
+            await asyncio.sleep(5)
 
-async def cors_headers(response):
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Headers'] = '*'
-    return response
+def cors(r):
+    r.headers['Access-Control-Allow-Origin'] = '*'
+    return r
 
-async def handle_options(request):
+async def h_root(req):
+    return cors(web.json_response({'ok': True, 'loading': not initial_load_done}))
+
+async def h_status(req):
+    tp = round(sum(t['pnl'] for t in trades.values() if t.get('pnl') is not None), 4)
+    ft = round(sum(f['payment'] for f in funding.values()), 4)
+    return cors(web.json_response({
+        'ok': True, 'connected': connected,
+        'account': get_account(),
+        'initial_load_done': initial_load_done,
+        'trades': len(trades), 'funding': len(funding),
+        'positions': len(positions),
+        'trade_pnl': tp, 'funding_total': ft,
+        'total_pnl': round(tp + ft, 4),
+        'last_incremental': last_incremental,
+        'last_update': last_update,
+        'ts': int(time.time() * 1000)
+    }))
+
+async def h_trades(req):
+    limit = int(req.rel_url.query.get('limit', 20000))
+    sym_f = req.rel_url.query.get('symbol', '').lower()
+    all_t = sorted(trades.values(), key=lambda t: int(t.get('ts', 0) or 0), reverse=True)
+    if sym_f:
+        all_t = [t for t in all_t if sym_f in (t.get('symbol') or '').lower()]
+    return cors(web.json_response({
+        'trades': all_t[:limit],
+        'total': len(all_t),
+        'loading': not initial_load_done
+    }))
+
+async def h_funding(req):
+    all_f = sorted(funding.values(), key=lambda f: int(f.get('ts', 0) or 0), reverse=True)
+    return cors(web.json_response({
+        'funding': all_f,
+        'total': round(sum(f['payment'] for f in all_f), 4),
+        'count': len(all_f)
+    }))
+
+async def h_positions(req):
+    return cors(web.json_response({'positions': list(positions.values())}))
+
+
+async def load_all_funding2(session, account, start_ts=None):
+    now_ms = int(time.time() * 1000)
+    start = start_ts or 1788220800000  # 2026-09-01
+    cursor = None
+    total = 0
+    while True:
+        url = (f"{BASE}/api/v1/positionFunding"
+               f"?account_index={account}&limit=100"
+               f"&start_timestamp={start}&end_timestamp={now_ms}")
+        if cursor:
+            url += f"&cursor={cursor}"
+        try:
+            async with session.get(url, headers=hdrs2()) as r:
+                if r.status != 200:
+                    break
+                data = await r.json()
+                items = data.get('position_fundings', [])
+                if not items:
+                    break
+                for item in items:
+                    fid = str(item.get('funding_id', ''))
+                    mid = str(item.get('market_id', ''))
+                    payment = float(item.get('change', 0))
+                    ts_val = item.get('timestamp', now_ms)
+                    if fid:
+                        funding2[fid] = {
+                            'id': fid, 'symbol': sym(mid),
+                            'payment': payment, 'ts': ts_val
+                        }
+                        total += 1
+                cursor = data.get('next_cursor')
+                if not cursor or len(items) < 100:
+                    break
+                await asyncio.sleep(0.2)
+        except Exception as e:
+            log.error(f"load_funding2: {e}")
+            break
+    ft = round(sum(f['payment'] for f in funding2.values()), 4) if funding2 else 0.0
+    log.info(f"Funding2: {total} payments, total={ft}")
+
+async def historical_load2(session, account):
+    global initial_load_done2, account_balance2
+    log.info("=== HISTORICAL LOAD2 START ===")
+    now = datetime.now(timezone.utc)
+    GENESIS2_MS = 1788220800000  # 2026-09-01
+    genesis = from_ms(GENESIS2_MS).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    chunks = []
+    cur = genesis
+    while cur < now:
+        nxt = cur + timedelta(days=7)
+        chunks.append((to_ms(cur), to_ms(min(nxt, now))))
+        cur = nxt
+    log.info(f"Account2: {len(chunks)} chunks")
+    for i, (s, e) in enumerate(chunks):
+        label = from_ms(s).strftime('%Y-%m-%d')
+        try:
+            url = f"{BASE}/api/v1/export?account_index={account}&type=trade&start_timestamp={s}&end_timestamp={e}"
+            async with session.get(url, headers=hdrs2()) as r:
+                if r.status == 200:
+                    data = await r.json()
+                    data_url = data.get('data_url') or data.get('url')
+                    if data_url:
+                        async with session.get(data_url) as r2:
+                            if r2.status == 200:
+                                text = await r2.text()
+                                chunk = parse_trade_csv(text)
+                                before = len(trades2)
+                                trades2.update(chunk)
+                                added = len(trades2) - before
+                                if added > 0:
+                                    log.info(f"Account2 chunk {label}: +{added} (total {len(trades2)})")
+        except Exception as e:
+            log.debug(f"Account2 chunk {label}: {e}")
+        await asyncio.sleep(0.2)
+    try:
+        async with session.get(f"{BASE}/api/v1/account?by=index&value={account}", headers=hdrs2()) as r:
+            if r.status == 200:
+                data = await r.json()
+                acct = (data.get('account') or [{}])[0] if isinstance(data.get('account'), list) else data.get('account', {})
+                account_balance2 = float(acct.get('total_asset_value', 0) or 0)
+    except: pass
+    await load_all_funding2(session, account)
+    wp = sum(1 for t in trades2.values() if t.get('pnl') is not None)
+    ft2 = round(sum(f['payment'] for f in funding2.values()), 4)
+    log.info(f"=== ACCOUNT2 DONE: {len(trades2)} trades ({wp} with PnL), {len(funding2)} funding, total={ft2} ===")
+    initial_load_done2 = True
+
+async def ws_listener2():
+    global connected2, last_update2
+    account = get_account2()
+    if not TOKEN2 or not account:
+        log.info("No LIGHTER_TOKEN_2")
+        return
+    async with ClientSession() as session:
+        await historical_load2(session, account)
+        while True:
+            await asyncio.sleep(900)
+            try:
+                now_ms = int(time.time() * 1000)
+                now_dt = datetime.now(timezone.utc)
+                prev_month = (now_dt.replace(day=1) - timedelta(days=1)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                ts = to_ms(prev_month)
+                url = f"{BASE}/api/v1/export?account_index={account}&type=trade&start_timestamp={ts}&end_timestamp={now_ms}"
+                async with session.get(url, headers=hdrs2()) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        data_url = data.get('data_url') or data.get('url')
+                        if data_url:
+                            async with session.get(data_url) as r2:
+                                if r2.status == 200:
+                                    text = await r2.text()
+                                    new = parse_trade_csv(text)
+                                    before = len(trades2)
+                                    trades2.update(new)
+                                    log.info(f"Account2 incremental: +{len(trades2)-before} new trades")
+                # Update funding2
+                now_dt2 = datetime.now(timezone.utc)
+                prev_m2 = (now_dt2.replace(day=1) - timedelta(days=1)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                await load_all_funding2(session, account, start_ts=to_ms(prev_m2))
+            except Exception as e:
+                log.error(f"Account2 incremental: {e}")
+
+async def h_summary2(req):
+    ts = today_start_ms()
+    closes = [t for t in trades2.values() if t.get('tradeType') == 'close' and t.get('pnl') is not None]
+    pnls = [t['pnl'] for t in closes]
+    tp = round(sum(pnls), 4)
+    ft = round(sum(f['payment'] for f in funding2.values()), 4) if funding2 else 0.0
+    wins = sum(1 for p in pnls if p > 0)
+    losses = sum(1 for p in pnls if p < 0)
+    wr = round(wins / len(pnls) * 100, 1) if pnls else 0
+    today_c = [t for t in closes if int(t.get('ts', 0) or 0) >= ts]
+    today_pnl = round(sum(t['pnl'] for t in today_c), 4)
+    now = int(time.time() * 1000)
+    by_sym = {}
+    for t in closes:
+        s = t.get('symbol', '?')
+        if s not in by_sym:
+            by_sym[s] = {'symbol': s, 'trades': 0, 'pnl': 0.0, 'wins': 0, 'losses': 0, 'best': None, 'worst': None, 'funding': 0, 'total_pnl': 0}
+        m = by_sym[s]
+        m['trades'] += 1; m['pnl'] += t['pnl']
+        if t['pnl'] > 0: m['wins'] += 1
+        else: m['losses'] += 1
+        if m['best'] is None or t['pnl'] > m['best']: m['best'] = t['pnl']
+        if m['worst'] is None or t['pnl'] < m['worst']: m['worst'] = t['pnl']
+    for s in by_sym:
+        by_sym[s]['pnl'] = round(by_sym[s]['pnl'], 4)
+        by_sym[s]['total_pnl'] = round(by_sym[s]['pnl'], 4)
+    return cors(web.json_response({
+        'total_pnl': round(tp + ft, 4), 'trade_pnl': tp, 'funding_total': ft,
+        'today_pnl': today_pnl, 'total_trades': len(trades2), 'closed_trades': len(closes),
+        'today_trades': len(today_c), 'wins': wins, 'losses': losses, 'win_rate': wr,
+        'fee_total': round(sum(float(t.get('fee') or 0) for t in trades2.values()), 4),
+        'by_symbol': list(by_sym.values()), 'positions': list(positions2.values()),
+        'connected': connected2, 'initial_load_done': initial_load_done2,
+        'account_balance': account_balance2, 'last_update': last_update2
+    }))
+
+async def h_trades2(req):
+    limit = int(req.rel_url.query.get('limit', 20000))
+    all_t = sorted(trades2.values(), key=lambda t: int(t.get('ts', 0) or 0), reverse=True)
+    return cors(web.json_response({'trades': all_t[:limit], 'total': len(all_t), 'loading': not initial_load_done2}))
+
+async def h_funding2(req):
+    all_f = sorted(funding2.values(), key=lambda f: int(f.get('ts', 0) or 0), reverse=True)
+    return cors(web.json_response({'funding': all_f, 'total': round(sum(f['payment'] for f in funding2.values()), 4)}))
+
+async def h_get_movimientos(req):
+    return cors(web.json_response(movimientos_data))
+
+async def h_save_movimientos(req):
+    global movimientos_data
+    try:
+        data = await req.json()
+        movimientos_data = data
+        save_movimientos_data(data)
+        return cors(web.json_response({'ok': True}))
+    except Exception as e:
+        return cors(web.json_response({'ok': False, 'error': str(e)}))
+
+async def h_summary(req):
+    ts = today_start_ms()
+    closes = [t for t in trades.values() if t.get('tradeType') == 'close' and t.get('pnl') is not None]
+    pnls = [t['pnl'] for t in closes]
+    tp = round(sum(pnls), 4)
+    ft = round(sum(f['payment'] for f in funding.values()), 4)
+    wins = sum(1 for p in pnls if p > 0)
+    losses = sum(1 for p in pnls if p < 0)
+    wr = round(wins / len(pnls) * 100, 1) if pnls else 0
+    today_c = [t for t in closes if int(t.get('ts', 0) or 0) >= ts]
+    today_pnl = round(sum(t['pnl'] for t in today_c), 4)
+    today_f = round(sum(f['payment'] for f in funding.values() if int(f.get('ts', 0) or 0) >= ts), 4)
+    by_sym = {}
+    for t in closes:
+        s = t.get('symbol', '?')
+        if s not in by_sym:
+            by_sym[s] = {'symbol': s, 'trades': 0, 'pnl': 0.0, 'wins': 0, 'losses': 0, 'best': None, 'worst': None}
+        m = by_sym[s]
+        m['trades'] += 1; m['pnl'] += t['pnl']
+        if t['pnl'] > 0: m['wins'] += 1
+        elif t['pnl'] < 0: m['losses'] += 1
+        if m['best'] is None or t['pnl'] > m['best']: m['best'] = t['pnl']
+        if m['worst'] is None or t['pnl'] < m['worst']: m['worst'] = t['pnl']
+    for s in by_sym:
+        by_sym[s]['pnl'] = round(by_sym[s]['pnl'], 4)
+        if by_sym[s]['best']: by_sym[s]['best'] = round(by_sym[s]['best'], 4)
+        if by_sym[s]['worst']: by_sym[s]['worst'] = round(by_sym[s]['worst'], 4)
+    return cors(web.json_response({
+        'total_pnl': round(tp + ft, 4),
+        'trade_pnl': tp, 'funding_total': ft,
+        'today_pnl': round(today_pnl + today_f, 4),
+        'today_trade_pnl': today_pnl, 'today_funding': today_f,
+        'total_trades': len(trades), 'closed_trades': len(closes),
+        'today_trades': len(today_c), 'wins': wins, 'losses': losses, 'win_rate': wr,
+        'fee_total': round(sum(float(t.get('fee') or 0) for t in trades.values()), 4),
+        'by_symbol': list(by_sym.values()),
+        'positions': list(positions.values()),
+        'connected': connected,
+        'initial_load_done': initial_load_done,
+        'account_balance': account_balance.get('value') if isinstance(account_balance, dict) else None,
+        'last_update': last_update
+    }))
+
+async def h_options(req):
     return web.Response(headers={
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, OPTIONS',
         'Access-Control-Allow-Headers': '*'
     })
 
-async def handle_status(request):
-    account_index = parse_account_index(TOKEN)
-    resp = web.json_response({
-        'status': 'ok',
-        'connected': connected,
-        'account_index': account_index,
-        'trades_count': len(trades),
-        'positions_count': len(positions),
-        'last_update': last_update,
-        'server_time': int(time.time()*1000)
-    })
-    resp.headers['Access-Control-Allow-Origin'] = '*'
-    return resp
+async def on_start(app):
+    app['task'] = asyncio.ensure_future(ws_listener())
+    if TOKEN2:
+        app['task2'] = asyncio.ensure_future(ws_listener2())
 
-async def handle_trades(request):
-    limit = int(request.rel_url.query.get('limit', 1000))
-    offset = int(request.rel_url.query.get('offset', 0))
-    symbol = request.rel_url.query.get('symbol', '').lower()
-    
-    all_trades = sorted(trades.values(), key=lambda t: int(t.get('ts', 0) or 0), reverse=True)
-    
-    if symbol:
-        all_trades = [t for t in all_trades if symbol in (t.get('symbol') or '').lower()]
-    
-    total = len(all_trades)
-    page = all_trades[offset:offset+limit]
-    
-    resp = web.json_response({
-        'trades': page,
-        'total': total,
-        'offset': offset,
-        'limit': limit,
-        'last_update': last_update
-    })
-    resp.headers['Access-Control-Allow-Origin'] = '*'
-    return resp
+async def on_stop(app):
+    app['task'].cancel()
+    try: await app['task']
+    except asyncio.CancelledError: pass
 
-async def handle_positions(request):
-    resp = web.json_response({
-        'positions': list(positions.values()),
-        'last_update': last_update
-    })
-    resp.headers['Access-Control-Allow-Origin'] = '*'
-    return resp
-
-async def handle_summary(request):
-    pnls = [t['pnl'] for t in trades.values() if t.get('pnl') is not None]
-    total_pnl = round(sum(pnls), 4) if pnls else 0
-    wins = len([p for p in pnls if p > 0])
-    losses = len([p for p in pnls if p < 0])
-    win_rate = round(wins / len(pnls) * 100, 1) if pnls else 0
-    
-    # Today
-    today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    today_ts = int(today_start.timestamp() * 1000)
-    today_trades = [t for t in trades.values() if int(t.get('ts', 0) or 0) >= today_ts]
-    today_pnls = [t['pnl'] for t in today_trades if t.get('pnl') is not None]
-    today_pnl = round(sum(today_pnls), 4) if today_pnls else 0
-    
-    # By symbol
-    by_symbol = {}
-    for t in trades.values():
-        sym = t.get('symbol', '?')
-        if sym not in by_symbol:
-            by_symbol[sym] = {'symbol': sym, 'trades': 0, 'pnl': 0, 'wins': 0, 'losses': 0}
-        by_symbol[sym]['trades'] += 1
-        if t.get('pnl') is not None:
-            by_symbol[sym]['pnl'] += t['pnl']
-            if t['pnl'] > 0: by_symbol[sym]['wins'] += 1
-            elif t['pnl'] < 0: by_symbol[sym]['losses'] += 1
-    for sym in by_symbol:
-        by_symbol[sym]['pnl'] = round(by_symbol[sym]['pnl'], 4)
-    
-    resp = web.json_response({
-        'total_pnl': total_pnl,
-        'today_pnl': today_pnl,
-        'total_trades': len(trades),
-        'today_trades': len(today_trades),
-        'wins': wins,
-        'losses': losses,
-        'win_rate': win_rate,
-        'by_symbol': list(by_symbol.values()),
-        'positions': list(positions.values()),
-        'connected': connected,
-        'last_update': last_update
-    })
-    resp.headers['Access-Control-Allow-Origin'] = '*'
-    return resp
-
-async def start_background_tasks(app):
-    app['ws_task'] = asyncio.ensure_future(ws_listener())
-
-async def cleanup_background_tasks(app):
-    app['ws_task'].cancel()
-    try:
-        await app['ws_task']
-    except asyncio.CancelledError:
-        pass
+async def handle_exception(loop, context):
+    msg = context.get("exception", context["message"])
+    log.error(f"Unhandled async exception: {msg}")
 
 def create_app():
     app = web.Application()
-    app.router.add_get('/status', handle_status)
-    app.router.add_get('/trades', handle_trades)
-    app.router.add_get('/positions', handle_positions)
-    app.router.add_get('/summary', handle_summary)
-    app.router.add_options('/{path_info:.*}', handle_options)
-    app.on_startup.append(start_background_tasks)
-    app.on_cleanup.append(cleanup_background_tasks)
+    app.router.add_get('/', h_root)
+    app.router.add_get('/status', h_status)
+    app.router.add_get('/trades', h_trades)
+    app.router.add_get('/funding', h_funding)
+    app.router.add_get('/positions', h_positions)
+    app.router.add_get('/summary', h_summary)
+    app.router.add_get('/movimientos', h_get_movimientos)
+    app.router.add_post('/movimientos', h_save_movimientos)
+    app.router.add_get('/summary2', h_summary2)
+    app.router.add_get('/trades2', h_trades2)
+    app.router.add_get('/funding2', h_funding2)
+    app.router.add_options('/{p:.*}', h_options)
+    app.on_startup.append(on_start)
+    app.on_cleanup.append(on_stop)
     return app
 
 if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 8080))
-    log.info(f"Starting Lighter Tracker server on port {port}")
+    port = int(os.environ.get('PORT', 10000))
+    log.info(f"Starting on port {port}")
     web.run_app(create_app(), port=port)
