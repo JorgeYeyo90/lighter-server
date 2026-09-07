@@ -653,6 +653,12 @@ def create_app():
     app.router.add_get('/funding', h_funding)
     app.router.add_get('/positions', h_positions)
     app.router.add_get('/summary', h_summary)
+    app.router.add_get('/version', lambda r: cors(web.json_response({
+        'version': 'weekly-chunks-v2',
+        'chunk_type': 'weekly-7days',
+        'trades_count': len(trades),
+        'initial_load_done': initial_load_done
+    })))
     app.router.add_get('/movimientos', h_get_movimientos)
     app.router.add_post('/movimientos', h_save_movimientos)
     app.router.add_get('/summary2', h_summary2)
