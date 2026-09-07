@@ -14,29 +14,6 @@ log = logging.getLogger(__name__)
 trades = {}
 funding = {}
 positions = {}
-
-# Movimientos storage (deposits/withdrawals) - persisted to disk
-import json as _json
-
-MOVIMIENTOS_FILE = '/tmp/movimientos.json'
-
-def load_movimientos_data():
-    try:
-        with open(MOVIMIENTOS_FILE) as f:
-            return _json.load(f)
-    except:
-        return {'account1': [], 'account2': [], 'reserva_pct': 25}
-
-def save_movimientos_data(data):
-    try:
-        with open(MOVIMIENTOS_FILE, 'w') as f:
-            _json.dump(data, f)
-        return True
-    except Exception as e:
-        log.error(f"save_movimientos: {e}")
-        return False
-
-movimientos_data = load_movimientos_data()
 market_map = {}
 connected = False
 last_update = 0
@@ -195,23 +172,18 @@ async def historical_load(session, account):
     cur = genesis
     chunks = []
     while cur < now:
-        nxt = cur + timedelta(days=7)
+        nxt = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
         chunks.append((to_ms(cur), to_ms(min(nxt, now))))
         cur = nxt
-    log.info(f"Loading {len(chunks)} weekly chunks")
+    log.info(f"Loading {len(chunks)} monthly chunks")
     for i, (s, e) in enumerate(chunks):
-        label = from_ms(s).strftime('%Y-%m-%d')
+        label = from_ms(s).strftime('%Y-%m')
         text = await export_call(session, account, s, e, 'trade')
         if text:
             chunk = parse_trade_csv(text)
-            before = len(trades)
             trades.update(chunk)
-            added = len(trades) - before
-            if added > 0:
-                log.info(f"Chunk {i+1}/{len(chunks)} {label}: +{added} (total {len(trades)})")
-        else:
-            log.debug(f"Chunk {i+1}/{len(chunks)} {label}: no data")
-        await asyncio.sleep(0.2)
+            log.info(f"Chunk {i+1}/{len(chunks)} {label}: +{len(chunk)} trades (total {len(trades)})")
+        await asyncio.sleep(0.3)
     await load_all_funding(session, account)
     wp = sum(1 for t in trades.values() if t.get('pnl') is not None)
     ft = round(sum(f['payment'] for f in funding.values()), 4)
@@ -553,7 +525,6 @@ async def h_summary2(req):
         'total_pnl': round(tp + ft, 4), 'trade_pnl': tp, 'funding_total': ft,
         'today_pnl': today_pnl, 'total_trades': len(trades2), 'closed_trades': len(closes),
         'today_trades': len(today_c), 'wins': wins, 'losses': losses, 'win_rate': wr,
-        'fee_total': round(sum(float(t.get('fee') or 0) for t in trades2.values()), 4),
         'by_symbol': list(by_sym.values()), 'positions': list(positions2.values()),
         'connected': connected2, 'initial_load_done': initial_load_done2,
         'account_balance': account_balance2, 'last_update': last_update2
@@ -567,19 +538,6 @@ async def h_trades2(req):
 async def h_funding2(req):
     all_f = sorted(funding2.values(), key=lambda f: int(f.get('ts', 0) or 0), reverse=True)
     return cors(web.json_response({'funding': all_f, 'total': round(sum(f['payment'] for f in funding2.values()), 4)}))
-
-async def h_get_movimientos(req):
-    return cors(web.json_response(movimientos_data))
-
-async def h_save_movimientos(req):
-    global movimientos_data
-    try:
-        data = await req.json()
-        movimientos_data = data
-        save_movimientos_data(data)
-        return cors(web.json_response({'ok': True}))
-    except Exception as e:
-        return cors(web.json_response({'ok': False, 'error': str(e)}))
 
 async def h_summary(req):
     ts = today_start_ms()
@@ -615,7 +573,6 @@ async def h_summary(req):
         'today_trade_pnl': today_pnl, 'today_funding': today_f,
         'total_trades': len(trades), 'closed_trades': len(closes),
         'today_trades': len(today_c), 'wins': wins, 'losses': losses, 'win_rate': wr,
-        'fee_total': round(sum(float(t.get('fee') or 0) for t in trades.values()), 4),
         'by_symbol': list(by_sym.values()),
         'positions': list(positions.values()),
         'connected': connected,
@@ -653,14 +610,6 @@ def create_app():
     app.router.add_get('/funding', h_funding)
     app.router.add_get('/positions', h_positions)
     app.router.add_get('/summary', h_summary)
-    app.router.add_get('/version', lambda r: cors(web.json_response({
-        'version': 'weekly-chunks-v2',
-        'chunk_type': 'weekly-7days',
-        'trades_count': len(trades),
-        'initial_load_done': initial_load_done
-    })))
-    app.router.add_get('/movimientos', h_get_movimientos)
-    app.router.add_post('/movimientos', h_save_movimientos)
     app.router.add_get('/summary2', h_summary2)
     app.router.add_get('/trades2', h_trades2)
     app.router.add_get('/funding2', h_funding2)
